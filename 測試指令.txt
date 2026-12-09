@@ -12,12 +12,20 @@ docker compose up -d --build
 
   開啟即時監控**：另開一個終端機
    ```bash
+<<<<<<< HEAD
    python analyzer/live_monitor.py
+=======
+   python3 analyzer/live_monitor.py
+>>>>>>> 5b4366a0da2d5eb6e7506349c4193070065042a6
    ```
 
 **產出異常分析報告**：
    ```bash
+<<<<<<< HEAD
    python analyzer/live_monitor.py
+=======
+   python3 analyzer/generate_report.py
+>>>>>>> 5b4366a0da2d5eb6e7506349c4193070065042a6
    ```
    打開 `logs/security_report.html`，講解事件統計、攻擊來源排行榜、
    封鎖紀錄與對應的修補建議。
