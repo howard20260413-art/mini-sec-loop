@@ -1,13 +1,6 @@
 #!/bin/bash
 set -e
-
-# ??eth0 蝬?憭??函??抒雯 IP嚗芋?祉?撖衣雯頝臭葉銝?閫嚗????+ 甇?虜雿輻??
-# 172.28.0.20 : 銝?IP嚗?閫?/ ?菜?餅???
-# 172.28.0.21 : Web 撘梢??餅???SQLi / XSS / 頝臬??風嚗?
-# 172.28.0.22 : DDoS / HTTP Flood 畾剖?蝭暺?
-# 172.28.0.30 : 甇?虜??雿輻??撽??脩?? Fail2ban 銝?隤文甇?虜瘚?嚗?
-for ip in 172.28.0.21/16 172.28.0.22/16 172.28.0.30/16; do
-    ip addr add "$ip" dev eth0 2>/dev/null || true
-done
-
+ip addr add 172.28.0.21/16 dev eth0 2>/dev/null || true
+ip addr add 172.28.0.22/16 dev eth0 2>/dev/null || true
+ip addr add 172.28.0.30/16 dev eth0 2>/dev/null || true
 exec python3 /app/attack_suite.py

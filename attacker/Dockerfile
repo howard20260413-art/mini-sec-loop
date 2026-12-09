@@ -6,6 +6,6 @@ RUN apt-get update && apt-get install -y iproute2 \
 
 WORKDIR /app
 COPY attack_suite.py entrypoint.sh /app/
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i '1s/^\xef\xbb\xbf//; s/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 ENTRYPOINT ["/app/entrypoint.sh"]
