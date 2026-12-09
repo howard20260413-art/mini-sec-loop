@@ -1,21 +1,40 @@
-# Fail2ban 自訂 jail：針對靶機網站的暴力破解 / SQLi 嘗試進行封鎖
-# 注意：logtarget / loglevel 屬於 fail2ban.local 的設定，不是這裡
+# Fail2ban 多層次防護規則：依風險等級設定不同封鎖門檻
+# 注意：不要把 backend = polling 寫在 [DEFAULT]，否則會影響 Ubuntu 預設的 sshd jail
 [DEFAULT]
 
+# 明確停用容器內不需要的 sshd jail，避免因缺少 /var/log/auth.log 導致 Fail2ban 啟動失敗
+[sshd]
+enabled = false
+
+# 1. 一般 Web 攻擊（暴力破解 / SQLi / XSS）：60 秒內違規 3 次封鎖 5 分鐘
 [web-auth]
 enabled  = true
 filter   = web-auth
-# 強制使用檔案輪詢（polling），不要讓 Fail2ban 的 "auto" 自動選到 systemd/journal
-# 否則它會去監看 journalctl，而不是我們自訂的 access.log 檔案
 backend  = polling
-# 直接監控 app.py 寫出的共用日誌
 logpath  = /var/log/app/access.log
-# 60 秒內連續失敗 3 次即封鎖
 maxretry = 3
 findtime = 60
-# 封鎖 5 分鐘（Demo 用，方便現場不用等太久）
 bantime  = 300
-# 注意：port 必須對應「實際服務監聽的埠號」，不是隨便寫 http/https 就好
-# 這裡 FastAPI 實際跑在 8000，所以攔截規則也必須對準 8000，
-# 否則 Fail2ban 雖然把 IP 加進了封鎖清單，封包卻根本不會被導進這條規則比對，等於沒擋到
 action   = iptables-multiport[name=web-auth, port="8000", protocol=tcp]
+
+# 2. 高風險攻擊（路徑遍歷 / LFI）：零容忍，觸發 1 次即封鎖 10 分鐘
+[web-critical]
+enabled  = true
+filter   = web-critical
+backend  = polling
+logpath  = /var/log/app/access.log
+maxretry = 1
+findtime = 60
+bantime  = 600
+action   = iptables-multiport[name=web-critical, port="8000", protocol=tcp]
+
+# 3. 應用層 DDoS / HTTP Flood：30 秒內觸發 2 次速率異常即封鎖 5 分鐘
+[web-ddos]
+enabled  = true
+filter   = web-ddos
+backend  = polling
+logpath  = /var/log/app/access.log
+maxretry = 2
+findtime = 30
+bantime  = 300
+action   = iptables-multiport[name=web-ddos, port="8000", protocol=tcp]

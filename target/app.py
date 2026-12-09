@@ -1,12 +1,13 @@
 """
-blue-target 靶機容器 — 簡易個人網站 + 假登入/查詢與多狀態碼目錄端點
-僅使用 FastAPI 做為最輕量的 Web 框架，業務邏輯全部是 Python 基礎語法
-（字串處理、檔案寫入、時間格式化），方便在面試現場逐行講解。
+blue-target 靶機容器 — 簡易個人網站 + 多狀態碼端點 + OWASP 攻擊與 DDoS 偵測
+僅使用 FastAPI 與 Python 標準庫，方便在面試現場逐行講解防禦與偵測原理。
 """
-from fastapi import FastAPI, Request, Form, Query
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from collections import defaultdict, deque
 from datetime import datetime
 import os
+import time
+from fastapi import FastAPI, Request, Form, Query
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
 app = FastAPI(title="mini-sec-loop target")
 
@@ -20,11 +21,25 @@ SQLI_PATTERNS = [
     "' or 1=1", "' or '1'='1", "union select", "--", "drop table", "sleep(", "xp_cmdshell",
 ]
 
+XSS_PATTERNS = [
+    "<script", "</script>", "onerror=", "onload=", "javascript:", "alert(", "<img ", "<svg",
+]
+
+TRAVERSAL_PATTERNS = [
+    "../", "..\\", "%2e%2e", "/etc/passwd", "/etc/shadow", "win.ini", "boot.ini",
+]
+
 PROFILE = {
     "name": "Howard",
     "title": "資安工程師 Demo 作品集",
-    "skills": ["Linux", "Docker", "Apache2 / Fail2ban", "FortiGate", "Python", "紅隊攻防演練"],
+    "skills": ["Linux", "Docker", "Apache2 / Fail2ban", "iptables 防火牆", "FortiGate", "Python", "紅隊攻防演練"],
 }
+
+# ---- 應用層滑動視窗限流（搭配底層 iptables hashlimit 形成雙層 DDoS 防護）----
+RATE_WINDOW_SEC = 5.0
+RATE_MAX_REQ = 18
+_ip_timestamps = defaultdict(deque)
+_last_flood_log = {}
 
 
 def log_event(tag: str, ip: str, extra: str = "") -> None:
@@ -43,10 +58,33 @@ def get_client_ip(request: Request) -> str:
 
 
 @app.middleware("http")
-async def access_log_middleware(request: Request, call_next):
-    """所有請求都留一筆基礎紀錄，供目錄掃描 / 狀態碼統計使用。"""
-    response = await call_next(request)
+async def security_and_access_middleware(request: Request, call_next):
+    """統一處理應用層 DDoS 偵測、路徑遍歷檢查與存取日誌紀錄。"""
     ip = get_client_ip(request)
+    now = time.time()
+
+    # 1. 滑動視窗頻率檢查（5 秒內超過 18 次請求視為 HTTP Flood）
+    dq = _ip_timestamps[ip]
+    while dq and now - dq[0] > RATE_WINDOW_SEC:
+        dq.popleft()
+    dq.append(now)
+
+    if len(dq) > RATE_MAX_REQ:
+        # 每 0.5 秒最多寫一筆 [DDOS_FLOOD]，避免日誌暴增同時足夠觸發 Fail2ban
+        if now - _last_flood_log.get(ip, 0) >= 0.5:
+            _last_flood_log[ip] = now
+            log_event("DDOS_FLOOD", ip, f"rate={len(dq)}req/{int(RATE_WINDOW_SEC)}s path={request.url.path}")
+        log_event("REQUEST", ip, f"method={request.method} path={request.url.path} status=429")
+        return JSONResponse(status_code=429, content={"status": "rate_limited", "message": "請求過於頻繁，已觸發流量防護"})
+
+    # 2. 全域路徑遍歷檢查（針對 URL Path 與 Query）
+    raw_target = f"{request.url.path}?{request.url.query}".lower()
+    if any(p in raw_target for p in TRAVERSAL_PATTERNS):
+        log_event("PATH_TRAVERSAL", ip, f"target={request.url.path}?{request.url.query}")
+        log_event("REQUEST", ip, f"method={request.method} path={request.url.path} status=403")
+        return JSONResponse(status_code=403, content={"status": "blocked", "message": "偵測到路徑遍歷攻擊行為"})
+
+    response = await call_next(request)
     log_event(
         "REQUEST",
         ip,
@@ -66,7 +104,7 @@ def home():
         <p>{PROFILE['title']}</p>
         <h3>技能</h3>
         <ul>{skills_html}</ul>
-        <p>這是面試 Demo 用的假靶機網站，內建 <a href="/login">/login</a> 與 /search 等端點。</p>
+        <p>這是面試 Demo 用的假靶機網站，內建 <a href="/login">/login</a>、/search、/download 等測試端點。</p>
       </body>
     </html>
     """
@@ -106,9 +144,23 @@ def search(request: Request, q: str = Query("")):
     lowered = q.lower()
     if any(p in lowered for p in SQLI_PATTERNS):
         log_event("SQLI_ATTEMPT", ip, f"payload={q}")
-        return JSONResponse(status_code=403, content={"status": "blocked", "message": "偵測到可疑查詢語法"})
+        return JSONResponse(status_code=403, content={"status": "blocked", "message": "偵測到可疑 SQL 查詢語法"})
+    if any(p in lowered for p in XSS_PATTERNS):
+        log_event("XSS_ATTEMPT", ip, f"payload={q}")
+        return JSONResponse(status_code=403, content={"status": "blocked", "message": "偵測到可疑 XSS 腳本語法"})
     log_event("SEARCH", ip, f"query={q}")
     return {"status": "ok", "query": q, "results": []}
+
+
+@app.get("/download")
+def download(request: Request, file: str = Query("readme.txt")):
+    """模擬檔案下載端點，供路徑遍歷（Path Traversal / LFI）測試。"""
+    ip = get_client_ip(request)
+    lowered = file.lower()
+    if any(p in lowered for p in TRAVERSAL_PATTERNS):
+        log_event("PATH_TRAVERSAL", ip, f"file={file}")
+        return JSONResponse(status_code=403, content={"status": "blocked", "message": "禁止存取非授權路徑"})
+    return {"status": "ok", "file": file, "content": "sample public file"}
 
 
 @app.get("/robots.txt", response_class=PlainTextResponse)
@@ -120,7 +172,7 @@ def robots():
 @app.get("/api")
 def api_info():
     """公開 API 資訊端點（HTTP 200）。"""
-    return {"service": "mini-sec-loop", "version": "1.1", "endpoints": ["/login", "/search", "/health"]}
+    return {"service": "mini-sec-loop", "version": "2.0", "endpoints": ["/login", "/search", "/download", "/health"]}
 
 
 @app.get("/admin")

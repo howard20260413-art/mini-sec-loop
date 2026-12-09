@@ -1,4 +1,4 @@
-# mini-sec-loop：迷你攻防演練與自動封鎖防禦閉環
+# mini-sec-loop (Phase 2)：多 IP 模擬 + 常駐防火牆 + 多層次 Fail2ban 攻防演練閉環
 # 一鍵啟動： docker compose up -d --build
 # 若已推到 GHCR，可把下面兩個 service 的 build 換成 image 直接拉取
 
@@ -31,6 +31,8 @@ services:
     build: ./attacker
     # image: ghcr.io/<你的github帳號>/mini-sec-attacker:latest
     container_name: red-attacker
+    cap_add:
+      - NET_ADMIN
     networks:
       sec-net:
         ipv4_address: 172.28.0.20

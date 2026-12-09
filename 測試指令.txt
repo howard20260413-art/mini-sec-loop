@@ -4,6 +4,15 @@ docker compose up -d --build
 
 啟動後：
 
+
+**確認 3 組 Jail 與常駐防火牆狀態：
+   ```bash
+   docker exec -it blue-target fail2ban-client status
+   docker exec -it blue-target iptables -L INPUT -n -v
+
+   ```
+
+
 - 靶機網站：http://localhost:8000
 - 攻擊機互動選單：
   ```bash
@@ -12,28 +21,29 @@ docker compose up -d --build
 
   開啟即時監控**：另開一個終端機
    ```bash
-<<<<<<< HEAD
    python analyzer/live_monitor.py
-=======
-   python3 analyzer/live_monitor.py
->>>>>>> 5b4366a0da2d5eb6e7506349c4193070065042a6
+
    ```
 
 **產出異常分析報告**：
    ```bash
-<<<<<<< HEAD
-   python analyzer/live_monitor.py
-=======
    python3 analyzer/generate_report.py
->>>>>>> 5b4366a0da2d5eb6e7506349c4193070065042a6
+
    ```
    打開 `logs/security_report.html`，講解事件統計、攻擊來源排行榜、
    封鎖紀錄與對應的修補建議。
 
 
-**手動解封指令
+**手動解封指令：
    ```bash
    docker exec -it blue-target fail2ban-client set web-auth unbanip 172.28.0.20
+
+
+**產出並開啟新版多 IP 分析報告：
+   ```bash
+   python analyzer/generate_report.py
+   start .\logs\security_report.html
+
 
 關閉
 docker compose down
