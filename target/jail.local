@@ -1,0 +1,21 @@
+# Fail2ban 自訂 jail：針對靶機網站的暴力破解 / SQLi 嘗試進行封鎖
+# 注意：logtarget / loglevel 屬於 fail2ban.local 的設定，不是這裡
+[DEFAULT]
+
+[web-auth]
+enabled  = true
+filter   = web-auth
+# 強制使用檔案輪詢（polling），不要讓 Fail2ban 的 "auto" 自動選到 systemd/journal
+# 否則它會去監看 journalctl，而不是我們自訂的 access.log 檔案
+backend  = polling
+# 直接監控 app.py 寫出的共用日誌
+logpath  = /var/log/app/access.log
+# 60 秒內連續失敗 3 次即封鎖
+maxretry = 3
+findtime = 60
+# 封鎖 5 分鐘（Demo 用，方便現場不用等太久）
+bantime  = 300
+# 注意：port 必須對應「實際服務監聽的埠號」，不是隨便寫 http/https 就好
+# 這裡 FastAPI 實際跑在 8000，所以攔截規則也必須對準 8000，
+# 否則 Fail2ban 雖然把 IP 加進了封鎖清單，封包卻根本不會被導進這條規則比對，等於沒擋到
+action   = iptables-multiport[name=web-auth, port="8000", protocol=tcp]

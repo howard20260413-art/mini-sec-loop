@@ -1,0 +1,5 @@
+# 控制 fail2ban-server 這個程式本身的行為（不是 jail 設定）
+[Definition]
+# 把 fail2ban 自己的 log 寫到共享 volume，才看得到真正的除錯訊息
+logtarget = /var/log/app/fail2ban.log
+loglevel = INFO

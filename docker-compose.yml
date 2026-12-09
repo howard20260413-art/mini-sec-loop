@@ -1,0 +1,40 @@
+# mini-sec-loop：迷你攻防演練與自動封鎖防禦閉環
+# 一鍵啟動： docker compose up -d --build
+# 若已推到 GHCR，可把下面兩個 service 的 build 換成 image 直接拉取
+
+networks:
+  sec-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+services:
+  blue-target:
+    build: ./target
+    # image: ghcr.io/<你的github帳號>/mini-sec-target:latest
+    container_name: blue-target
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    networks:
+      sec-net:
+        ipv4_address: 172.28.0.10
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/var/log/app
+    environment:
+      - ACCESS_LOG=/var/log/app/access.log
+
+  red-attacker:
+    build: ./attacker
+    # image: ghcr.io/<你的github帳號>/mini-sec-attacker:latest
+    container_name: red-attacker
+    networks:
+      sec-net:
+        ipv4_address: 172.28.0.20
+    depends_on:
+      - blue-target
+    stdin_open: true
+    tty: true
