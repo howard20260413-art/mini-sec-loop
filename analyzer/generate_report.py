@@ -1,11 +1,12 @@
 """
-日誌異常分析報告產生器 — 只用 Python 標準函式庫（re / collections / datetime / os）
-讀取 blue-target 寫出的 access.log 與 fail2ban.log，輸出 Markdown + HTML 報告。
+日誌異常分析報告產生器 — 只用 Python 標準函式庫（re / collections / datetime / html / os）
+讀取 blue-target 寫出的 access.log 與 fail2ban.log，動態產出 Markdown 與儀表板風格 HTML 報告。
 執行方式（在專案根目錄）：
-    python3 analyzer/generate_report.py
+    python analyzer/generate_report.py
 """
 import collections
 import datetime
+import html
 import os
 import re
 
@@ -14,7 +15,13 @@ FAIL2BAN_LOG = os.environ.get("FAIL2BAN_LOG", "logs/fail2ban.log")
 REPORT_DIR = os.environ.get("REPORT_DIR", "logs")
 
 EVENT_RE = re.compile(r"^\[(?P<tag>\w+)\]\s+time=(?P<time>[\d\-: ]+)\s+ip=(?P<ip>\S+)\s*(?P<extra>.*)$")
-BAN_RE = re.compile(r"Ban (?P<ip>\d+\.\d+\.\d+\.\d+)")
+REQ_EXTRA_RE = re.compile(r"method=(?P<method>\S+)\s+path=(?P<path>\S+)\s+status=(?P<status>\d+)")
+F2B_ACTION_RE = re.compile(
+    r"^(?P<time>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),\d+.*\[(?P<jail>[^\]]+)\]\s+(?P<action>Ban|Unban)\s+(?P<ip>\d+\.\d+\.\d+\.\d+)"
+)
+
+ALERT_TAGS = ("AUTH_FAIL", "SQLI_ATTEMPT", "SENSITIVE_SCAN")
+SECURITY_TIMELINE_TAGS = ("AUTH_FAIL", "AUTH_OK", "SQLI_ATTEMPT", "SENSITIVE_SCAN")
 
 
 def parse_access_log(path):
@@ -24,105 +31,309 @@ def parse_access_log(path):
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             m = EVENT_RE.match(line.strip())
-            if m:
-                events.append(m.groupdict())
+            if not m:
+                continue
+            item = m.groupdict()
+            if item["tag"] == "REQUEST":
+                rm = REQ_EXTRA_RE.search(item["extra"])
+                if rm:
+                    item.update(rm.groupdict())
+            events.append(item)
     return events
 
 
 def parse_fail2ban_log(path):
-    bans = []
+    actions = []
     if not os.path.exists(path):
-        return bans
+        return actions
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            m = BAN_RE.search(line)
+            m = F2B_ACTION_RE.search(line.strip())
             if m:
-                bans.append({"ip": m.group("ip"), "raw": line.strip()})
-    return bans
+                actions.append(m.groupdict())
+    return actions
 
 
-def build_report_markdown(events, bans):
-    total = len(events)
+def analyze_data(events, f2b_actions):
     tag_counter = collections.Counter(e["tag"] for e in events)
+    requests = [e for e in events if e["tag"] == "REQUEST" and "status" in e]
+    status_counter = collections.Counter(e["status"] for e in requests)
+    path_status_counter = collections.Counter((e["path"], e["status"]) for e in requests)
+
     attack_ip_counter = collections.Counter(
-        e["ip"] for e in events if e["tag"] in ("AUTH_FAIL", "SQLI_ATTEMPT")
+        e["ip"] for e in events if e["tag"] in ALERT_TAGS
     )
+    security_events = [e for e in events if e["tag"] in SECURITY_TIMELINE_TAGS]
+
+    bans = [a for a in f2b_actions if a["action"] == "Ban"]
     banned_ip_counter = collections.Counter(b["ip"] for b in bans)
 
-    lines = []
-    lines.append("# 資安事件異常分析報告\n")
-    lines.append(f"產出時間：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+    times = [e["time"] for e in events if e.get("time")]
+    time_range = f"{times[0]} ~ {times[-1]}" if times else "尚無紀錄"
 
-    lines.append("\n## 事件總覽\n")
-    lines.append(f"- 總記錄事件數：{total}\n")
-    lines.append(f"- 已封鎖 IP 數：{len(banned_ip_counter)}\n")
+    total_alerts = sum(tag_counter.get(t, 0) for t in ALERT_TAGS)
+    total_requests = len(requests)
 
-    lines.append("\n## 事件類型統計\n")
-    if tag_counter:
-        for tag, cnt in tag_counter.most_common():
-            lines.append(f"- {tag}：{cnt} 筆\n")
+    recommendations = []
+    if tag_counter.get("AUTH_FAIL", 0) > 0:
+        recommendations.append(
+            f"偵測到 {tag_counter['AUTH_FAIL']} 次登入失敗（AUTH_FAIL），建議強制密碼複雜度、導入多因子驗證（MFA），並持續維持 Fail2ban 登入失敗自動封鎖策略。"
+        )
+    if tag_counter.get("AUTH_OK", 0) > 0:
+        recommendations.append(
+            f"紀錄到 {tag_counter['AUTH_OK']} 次成功登入（AUTH_OK），請確認是否為授權帳號之正常存取，並建議於高權限後台啟用登入通知。"
+        )
+    if tag_counter.get("SQLI_ATTEMPT", 0) > 0:
+        recommendations.append(
+            f"攔截到 {tag_counter['SQLI_ATTEMPT']} 次 SQL 注入探測（SQLI_ATTEMPT），建議全面採用參數化查詢（Prepared Statement / ORM）並搭配 WAF 過濾異常字元。"
+        )
+    if tag_counter.get("SENSITIVE_SCAN", 0) > 0:
+        recommendations.append(
+            f"偵測到 {tag_counter['SENSITIVE_SCAN']} 次敏感目錄或設定檔探測（如 /.env、/.git、/config），建議於 Web 伺服器層直接阻擋隱藏檔存取並檢視 robots.txt 暴露資訊。"
+        )
+    if status_counter.get("404", 0) >= 3:
+        recommendations.append(
+            f"短時間內出現 {status_counter['404']} 次 HTTP 404，疑似自動化目錄掃描（Dirb / Gobuster），建議針對高頻 404 來源套用速率限制或額外 Fail2ban 規則。"
+        )
+    if banned_ip_counter:
+        recommendations.append(
+            f"Fail2ban 已成功封鎖 {len(banned_ip_counter)} 個攻擊來源 IP（共 {len(bans)} 次 Ban 紀錄），自動防禦機制運作正常。"
+        )
+    if not recommendations:
+        recommendations.append("目前尚未偵測到明確異常或攻擊行為，建議持續透過即時監控觀察流量。")
+
+    return {
+        "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "time_range": time_range,
+        "total_events": len(events),
+        "total_requests": total_requests,
+        "total_alerts": total_alerts,
+        "tag_counter": tag_counter,
+        "status_counter": status_counter,
+        "path_status_counter": path_status_counter,
+        "attack_ip_counter": attack_ip_counter,
+        "security_events": security_events,
+        "f2b_actions": f2b_actions,
+        "banned_ip_counter": banned_ip_counter,
+        "recommendations": recommendations,
+    }
+
+
+def build_report_markdown(data):
+    lines = [
+        "# 資安事件異常分析報告\n",
+        f"- **產出時間**：{data['generated_at']}\n",
+        f"- **觀測時間區間**：{data['time_range']}\n",
+        "\n## 1. 事件總覽\n",
+        f"- 總記錄事件數：{data['total_events']} 筆\n",
+        f"- HTTP 請求總數：{data['total_requests']} 筆\n",
+        f"- 安全告警總數（AUTH_FAIL / SQLI / SENSITIVE_SCAN）：{data['total_alerts']} 筆\n",
+        f"- Fail2ban 已封鎖不重複 IP 數：{len(data['banned_ip_counter'])} 個\n",
+        "\n## 2. 事件類型統計\n",
+    ]
+    if data["tag_counter"]:
+        for tag, cnt in data["tag_counter"].most_common():
+            lines.append(f"- `{tag}`：{cnt} 筆\n")
     else:
         lines.append("- 尚無事件紀錄\n")
 
-    lines.append("\n## 攻擊來源 IP 排行榜（依異常行為次數）\n")
-    if attack_ip_counter:
-        for ip, cnt in attack_ip_counter.most_common(10):
-            lines.append(f"- {ip}：{cnt} 次異常行為\n")
+    lines.append("\n## 3. HTTP 狀態碼與目錄偵查摘要\n")
+    if data["status_counter"]:
+        for code, cnt in sorted(data["status_counter"].items()):
+            lines.append(f"- HTTP `{code}`：{cnt} 筆\n")
+        lines.append("\n| 存取路徑 | 狀態碼 | 次數 |\n| :--- | :---: | :---: |\n")
+        for (path, code), cnt in data["path_status_counter"].most_common(15):
+            lines.append(f"| `{path}` | {code} | {cnt} |\n")
+    else:
+        lines.append("- 尚無 HTTP 請求紀錄\n")
+
+    lines.append("\n## 4. 攻擊來源 IP 排行榜\n")
+    if data["attack_ip_counter"]:
+        for ip, cnt in data["attack_ip_counter"].most_common(10):
+            lines.append(f"- `{ip}`：{cnt} 次異常行為\n")
     else:
         lines.append("- 尚未偵測到異常行為\n")
 
-    lines.append("\n## Fail2ban 自動封鎖紀錄\n")
-    if banned_ip_counter:
-        for ip, cnt in banned_ip_counter.items():
-            lines.append(f"- {ip} 被封鎖 {cnt} 次\n")
+    lines.append("\n## 5. Fail2ban 自動封鎖 / 解封紀錄\n")
+    if data["f2b_actions"]:
+        lines.append("| 時間 | Jail | 動作 | IP |\n| :--- | :--- | :---: | :--- |\n")
+        for a in data["f2b_actions"]:
+            lines.append(f"| {a['time']} | {a['jail']} | {a['action']} | `{a['ip']}` |\n")
     else:
         lines.append("- 尚無封鎖紀錄\n")
 
-    lines.append("\n## 修補建議\n")
-    if tag_counter.get("AUTH_FAIL", 0) > 0:
-        lines.append("- 偵測到登入暴力破解嘗試，建議加強密碼複雜度、導入多因子驗證（MFA）、並持續觀察 Fail2ban 封鎖是否生效。\n")
-    if tag_counter.get("SQLI_ATTEMPT", 0) > 0:
-        lines.append("- 偵測到 SQL Injection 嘗試，建議所有資料庫查詢改用參數化查詢（Prepared Statement），並於 WAF / 應用層加強輸入驗證。\n")
-    if not tag_counter.get("AUTH_FAIL") and not tag_counter.get("SQLI_ATTEMPT"):
-        lines.append("- 目前尚未偵測到明確攻擊行為，建議持續監控。\n")
+    lines.append("\n## 6. 安全事件明細（最近 30 筆）\n")
+    if data["security_events"]:
+        lines.append("| 時間 | 來源 IP | 事件類型 | 詳細資訊 |\n| :--- | :--- | :--- | :--- |\n")
+        for e in data["security_events"][-30:]:
+            lines.append(f"| {e['time']} | `{e['ip']}` | `{e['tag']}` | `{e['extra']}` |\n")
+    else:
+        lines.append("- 尚無安全事件明細\n")
+
+    lines.append("\n## 7. 動態分析與修補建議\n")
+    for rec in data["recommendations"]:
+        lines.append(f"- {rec}\n")
 
     return "".join(lines)
 
 
-def markdown_to_simple_html(md_text: str) -> str:
-    """極簡轉換，不依賴第三方 Markdown 套件。"""
-    html = ["<html><head><meta charset='utf-8'><title>資安事件異常分析報告</title></head><body>"]
-    in_list = False
-    for line in md_text.splitlines():
-        if line.startswith("## "):
-            if in_list:
-                html.append("</ul>")
-                in_list = False
-            html.append(f"<h2>{line[3:]}</h2>")
-        elif line.startswith("# "):
-            html.append(f"<h1>{line[2:]}</h1>")
-        elif line.startswith("- "):
-            if not in_list:
-                html.append("<ul>")
-                in_list = True
-            html.append(f"<li>{line[2:]}</li>")
-        elif line.strip() == "":
-            continue
+def build_report_html(data):
+    """產出具備儀表板視覺與明細表格的自包含 HTML 報告（純標準庫）。"""
+    def badge(tag):
+        colors = {
+            "AUTH_FAIL": ("#fff3cd", "#856404"),
+            "SQLI_ATTEMPT": ("#f8d7da", "#842029"),
+            "SENSITIVE_SCAN": ("#f3e5f5", "#6a1b9a"),
+            "AUTH_OK": ("#d1e7dd", "#0f5132"),
+            "Ban": ("#f8d7da", "#842029"),
+            "Unban": ("#cff4fc", "#055160"),
+        }
+        bg, fg = colors.get(tag, ("#e2e8f0", "#334155"))
+        return f'<span class="badge" style="background:{bg};color:{fg};">{html.escape(tag)}</span>'
+
+    def status_badge(code):
+        if code.startswith("2"):
+            bg, fg = "#d1e7dd", "#0f5132"
+        elif code.startswith("3"):
+            bg, fg = "#cff4fc", "#055160"
+        elif code in ("401", "403"):
+            bg, fg = "#f8d7da", "#842029"
         else:
-            if in_list:
-                html.append("</ul>")
-                in_list = False
-            html.append(f"<p>{line}</p>")
-    if in_list:
-        html.append("</ul>")
-    html.append("</body></html>")
-    return "\n".join(html)
+            bg, fg = "#e2e8f0", "#475569"
+        return f'<span class="badge" style="background:{bg};color:{fg};">{html.escape(code)}</span>'
+
+    status_rows = "".join(
+        f"<tr><td>{status_badge(code)}</td><td>{cnt}</td></tr>"
+        for code, cnt in sorted(data["status_counter"].items())
+    ) or '<tr><td colspan="2" class="empty">尚無 HTTP 請求紀錄</td></tr>'
+
+    path_rows = "".join(
+        f"<tr><td><code>{html.escape(path)}</code></td><td>{status_badge(code)}</td><td>{cnt}</td></tr>"
+        for (path, code), cnt in data["path_status_counter"].most_common(15)
+    ) or '<tr><td colspan="3" class="empty">尚無目錄存取紀錄</td></tr>'
+
+    ip_rows = "".join(
+        f"<tr><td><code>{html.escape(ip)}</code></td><td>{cnt}</td><td>{data['banned_ip_counter'].get(ip, 0)}</td></tr>"
+        for ip, cnt in data["attack_ip_counter"].most_common(10)
+    ) or '<tr><td colspan="3" class="empty">尚未偵測到異常來源 IP</td></tr>'
+
+    f2b_rows = "".join(
+        f"<tr><td>{html.escape(a['time'])}</td><td><code>{html.escape(a['jail'])}</code></td>"
+        f"<td>{badge(a['action'])}</td><td><code>{html.escape(a['ip'])}</code></td></tr>"
+        for a in data["f2b_actions"]
+    ) or '<tr><td colspan="4" class="empty">尚無 Fail2ban 封鎖或解封紀錄</td></tr>'
+
+    sec_rows = "".join(
+        f"<tr><td>{html.escape(e['time'])}</td><td><code>{html.escape(e['ip'])}</code></td>"
+        f"<td>{badge(e['tag'])}</td><td><code>{html.escape(e['extra'])}</code></td></tr>"
+        for e in data["security_events"][-30:]
+    ) or '<tr><td colspan="4" class="empty">尚無安全事件明細</td></tr>'
+
+    rec_items = "".join(f"<li>{html.escape(r)}</li>" for r in data["recommendations"])
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-sec-loop 資安事件異常分析報告</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif; background: #f8fafc; color: #1e293b; margin: 0; padding: 24px; line-height: 1.6; }}
+  .container {{ max-width: 1080px; margin: 0 auto; }}
+  header {{ background: #0f172a; color: #f8fafc; padding: 24px 28px; border-radius: 12px; margin-bottom: 24px; }}
+  header h1 {{ margin: 0 0 8px 0; font-size: 24px; }}
+  .meta {{ font-size: 14px; color: #94a3b8; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px; }}
+  .kpi {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
+  .kpi .label {{ font-size: 13px; color: #64748b; margin-bottom: 6px; }}
+  .kpi .value {{ font-size: 28px; font-weight: 700; color: #0f172a; }}
+  .kpi.alert .value {{ color: #b91c1c; }}
+  .kpi.ban .value {{ color: #1d4ed8; }}
+  .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 20px; margin-bottom: 20px; }}
+  .card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
+  .card h2 {{ margin: 0 0 14px 0; font-size: 17px; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
+  th, td {{ text-align: left; padding: 9px 10px; border-bottom: 1px solid #f1f5f9; }}
+  th {{ background: #f8fafc; color: #475569; font-weight: 600; }}
+  code {{ background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: Consolas, Monaco, monospace; font-size: 13px; word-break: break-all; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+  .empty {{ text-align: center; color: #94a3b8; padding: 16px; }}
+  ul.recs {{ margin: 0; padding-left: 20px; }}
+  ul.recs li {{ margin-bottom: 8px; }}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>mini-sec-loop 資安事件異常分析報告</h1>
+    <div class="meta">產出時間：{html.escape(data['generated_at'])} ｜ 觀測區間：{html.escape(data['time_range'])}</div>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">總記錄事件數</div><div class="value">{data['total_events']}</div></div>
+    <div class="kpi"><div class="label">HTTP 請求總數</div><div class="value">{data['total_requests']}</div></div>
+    <div class="kpi alert"><div class="label">安全告警總數</div><div class="value">{data['total_alerts']}</div></div>
+    <div class="kpi ban"><div class="label">Fail2ban 封鎖 IP 數</div><div class="value">{len(data['banned_ip_counter'])}</div></div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h2>HTTP 狀態碼分佈</h2>
+      <table>
+        <thead><tr><th>狀態碼</th><th>次數</th></tr></thead>
+        <tbody>{status_rows}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>攻擊來源 IP 排行</h2>
+      <table>
+        <thead><tr><th>來源 IP</th><th>異常次數</th><th>被封鎖次數</th></tr></thead>
+        <tbody>{ip_rows}</tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>目錄偵查與熱門路徑摘要（Top 15）</h2>
+    <table>
+      <thead><tr><th>存取路徑</th><th>回應狀態碼</th><th>請求次數</th></tr></thead>
+      <tbody>{path_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Fail2ban 自動封鎖 / 解封時間軸</h2>
+    <table>
+      <thead><tr><th>時間</th><th>Jail</th><th>動作</th><th>來源 IP</th></tr></thead>
+      <tbody>{f2b_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>安全事件明細（最近 30 筆）</h2>
+    <table>
+      <thead><tr><th>時間</th><th>來源 IP</th><th>事件類型</th><th>詳細資訊 / Payload</th></tr></thead>
+      <tbody>{sec_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>動態分析與修補建議</h2>
+    <ul class="recs">{rec_items}</ul>
+  </div>
+</div>
+</body>
+</html>
+"""
 
 
 def main():
     events = parse_access_log(ACCESS_LOG)
-    bans = parse_fail2ban_log(FAIL2BAN_LOG)
-    report_md = build_report_markdown(events, bans)
+    f2b_actions = parse_fail2ban_log(FAIL2BAN_LOG)
+    data = analyze_data(events, f2b_actions)
+
+    report_md = build_report_markdown(data)
+    report_html = build_report_html(data)
 
     os.makedirs(REPORT_DIR, exist_ok=True)
     md_path = os.path.join(REPORT_DIR, "security_report.md")
@@ -131,7 +342,7 @@ def main():
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(report_md)
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(markdown_to_simple_html(report_md))
+        f.write(report_html)
 
     print(f"報告已輸出：\n  - {md_path}\n  - {html_path}")
 

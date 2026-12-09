@@ -1,0 +1,31 @@
+測試：
+cd mini-sec-loop
+docker compose up -d --build
+
+啟動後：
+
+- 靶機網站：http://localhost:8000
+- 攻擊機互動選單：
+  ```bash
+  docker exec -it red-attacker python3 attack_suite.py
+  ```
+
+  開啟即時監控**：另開一個終端機
+   ```bash
+   python analyzer/live_monitor.py
+   ```
+
+**產出異常分析報告**：
+   ```bash
+   python analyzer/live_monitor.py
+   ```
+   打開 `logs/security_report.html`，講解事件統計、攻擊來源排行榜、
+   封鎖紀錄與對應的修補建議。
+
+
+**手動解封指令
+   ```bash
+   docker exec -it blue-target fail2ban-client set web-auth unbanip 172.28.0.20
+
+關閉
+docker compose down

@@ -1,7 +1,7 @@
 """
 輕量化即時日誌監控（取代 ELK/Splunk）— 類似 tail -f，但針對事件類型上色高亮。
 執行方式（在專案根目錄）：
-    python3 analyzer/live_monitor.py
+    python analyzer/live_monitor.py
 """
 import os
 import time
@@ -11,6 +11,7 @@ ACCESS_LOG = os.environ.get("ACCESS_LOG", "logs/access.log")
 COLOR = {
     "AUTH_FAIL": "\033[93m",       # 黃：登入失敗
     "SQLI_ATTEMPT": "\033[91m",    # 紅：SQLi 嘗試
+    "SENSITIVE_SCAN": "\033[95m",  # 紫紅：敏感路徑探測
     "AUTH_OK": "\033[92m",         # 綠：登入成功
     "RESET": "\033[0m",
 }
